@@ -30,11 +30,11 @@ static uint32_t host_cycles;
 #define KEY_SHIFT 0x26
 #define KEY_SCISSORS 0x0C
 
-/* The library editor uses a private working file, never a physical tape track. */
+/* Loop Tools is a read-only view; only Save Copy creates a file. */
 #define EDIT_TRACK 4
-#define EDIT_WORK "/yaffs2/user/cliplib/edit-work.raw"
-static int edit_fd=-1, edit_src=-1, edit_phase, edit_failed;
-static int32_t edit_len, edit_pos;
+static int edit_fd=-1,edit_failed;
+static volatile int edit_phase;
+static int32_t edit_len;
 static te_span edit_rows[64]; static int edit_n;
 static volatile uint8_t edit_request, edit_return;
 static op1_tape_clip stage[512]; static int nstage, staging, rows_dirty;
@@ -48,8 +48,7 @@ int te_io_read(int t, int32_t pos, int16_t *d, int n) {
 }
 int te_io_write(int t, int32_t pos, const int16_t *d, int n) {
     if(t!=EDIT_TRACK)return t>=0&&t<4&&op1_tape_restore(t,pos,n,d)==n;
-    if(edit_fd<0||pos<0||n<0||pos>edit_len||n>edit_len-pos||op1_file_seek(edit_fd,pos*2,0)!=pos*2||op1_file_write(edit_fd,d,n*2)!=n*2){edit_failed=1;return 0;}
-    return 1;
+    edit_failed=1;return 0;
 }
 int te_clips(int t, te_span *out, int max)
 {
@@ -88,7 +87,7 @@ void te_edit(int before, int t, int32_t a, int32_t b)
         nstage = op1_tape_clips_get(t, stage, 512); if (nstage < 0) nstage = 0;
         staging = 1; rows_dirty = 0;
     } else {
-        if (rows_dirty && op1_tape_clips_set(t, stage, nstage) < 0) op1_toast_kind(OP1_TOAST_FAULT, "clips not saved");
+        if (rows_dirty && op1_tape_clips_set(t, stage, nstage) < 0) op1_toast("clips not saved");
         if (rows_dirty) op1_tape_notes_stale(1 << t);
         staging = 0; rows_dirty = 0;
         op1_tape_tool_edit(t, a, b, 0);
@@ -98,53 +97,52 @@ void *te_alloc(unsigned n) { return op1_heap_alloc(n); }
 void te_free(void *p) { op1_heap_free(p); }
 
 static void out_post(int16_t *l, int16_t *r);
+static volatile uint8_t shift_held;
+#include "loop.c"
+#include "inbox.h"
 #include "lib.c"
 
-/* Copy on open, and only save through the regular clip-library new-file path.
- * A power cut or failed tool never changes the original saved clip. */
 static void edit_cleanup(void)
 {
-    if(edit_src>=0){op1_file_close(edit_src);edit_src=-1;}
-    if(edit_fd>=0){op1_file_close(edit_fd);edit_fd=-1;op1_file_unlink(EDIT_WORK);}
+    lt_release();
     if(te.t==EDIT_TRACK)te_close();
+    if(edit_fd>=0){op1_file_close(edit_fd);edit_fd=-1;}
     edit_phase=0;edit_failed=0;edit_request=0;edit_return=0;staging=0;
 }
 static void edit_back(void)
 {
-    edit_cleanup();lib_direct=1;lib.on=1;lib.page=LP_LIST;lib_source=0;lib.pv=0;lib_refresh();op1_screen_redraw();
+    edit_cleanup();lib_direct=1;lib.on=1;lib.page=LP_LIST;reset_source();lib_show_size=1;lib.pv=0;lib_refresh();op1_screen_redraw();
 }
 static void edit_start(void)
 {
-    if(edit_phase||lib.job||lib.dropping||lib_source||lib.sel>=lib.n||op1_tape_transport()!=OP1_TAPE_STOPPED)return;
+    if(edit_phase||lib.job||lib.dropping||!lib.on||lib.sel>=lib.n||op1_tape_transport()!=OP1_TAPE_STOPPED){op1_toast("stop tape first");return;}
     edit_len=lib.e[lib.sel].len;
-    if(edit_len<2||edit_len>LIB_CB_MAX||op1_flash_free()<(uint32_t)edit_len*2+0x40000u){op1_toast("no room");return;}
-    char path[64];lib_path(path,lib.e[lib.sel].idx);
+    if(edit_len<2||edit_len>LIB_CB_MAX){op1_toast("invalid length");return;}
+    lib_cat(opened_name,lib.e[lib.sel].name);
     lib_pv_stop();lib_pv_service();
-    edit_src=op1_file_open(path,OP1_FILE_READ);
-    if(edit_src<0){op1_toast("not opened");return;}
-    edit_fd=op1_file_open(EDIT_WORK,OP1_FILE_RDWR|OP1_FILE_CREATE|OP1_FILE_TRUNC);
-    if(edit_fd<0){edit_cleanup();op1_toast("no room");return;}
-    edit_pos=0;edit_failed=0;edit_phase=1;op1_toast("opening clip");
+    edit_fd=read_entry(lib.e[lib.sel].idx);
+    if(edit_fd<0){op1_toast("file unavailable");return;}
+    if(op1_file_seek(edit_fd,0,2)!=edit_len*2){
+        op1_file_close(edit_fd);edit_fd=-1;op1_toast("clip size changed");return;
+    }
+    if(te.t>=0)te_close();
+    edit_failed=0;edit_n=1;edit_rows[0]=(te_span){0,edit_len};
+    int e=te_open(EDIT_TRACK,0);
+    if(e){edit_cleanup();lib_direct=1;op1_toast(e==1?"empty clip":"no memory");return;}
+    lt_reset();lib_direct_close();edit_phase=2;op1_screen_redraw();
 }
 static void edit_service(void)
 {
     if(edit_request){edit_request=0;edit_start();}
     if(edit_return){edit_back();return;}
-    if(edit_phase!=1)return;
-    int n=edit_len-edit_pos<TE_STEP?edit_len-edit_pos:TE_STEP;
-    if(n>0&&(op1_file_read(edit_src,lib_direct_rb,n*2)!=n*2||op1_file_write(edit_fd,lib_direct_rb,n*2)!=n*2)){edit_cleanup();op1_toast("not opened");return;}
-    edit_pos+=n;
-    if(edit_pos<edit_len)return;
-    op1_file_close(edit_src);edit_src=-1;
-    if(te.t>=0)te_close();
-    edit_n=1;edit_rows[0]=(te_span){0,edit_len};edit_phase=2;
-    if(te_open(EDIT_TRACK,0)){edit_cleanup();op1_toast("no memory");return;}
-    lib_direct_close();op1_screen_redraw();
+    if(edit_phase&&edit_failed&&!lib.job&&!lib_save_pending){
+        edit_back();op1_toast("clip read failed");
+    }
 }
 /* ---- key side (KeyHandler) ---- */
 static volatile uint8_t req;                            /* main loop: 1 editor open, 2 close, 3 direct library */
 static volatile uint8_t pend;                           /* main loop: a tool: 1 trim, 2 cut, 0x10 + job */
-static uint8_t tape_held, shift_held, hooked, taken[0x40];
+static uint8_t tape_held, hooked, taken[0x40];
 static volatile uint8_t save_hold_armed;
 static volatile uint32_t stale_at;                      /* tape + left / right (undo) was pressed: look again */
 static int32_t acc[4];
@@ -204,12 +202,18 @@ static void key_open(int code, int sh)
 }
 static int knob_open(int knob, int delta, int sh)
 {
-    if (knob == 3 && !sh && te.mode != TE_M_GAIN && te.mode != TE_M_DUP) { te_scrub_turn(delta); return 1; }   /* scrub: the raw turn */
+    if(te.t==EDIT_TRACK){
+        if(lib.job||lib.cmd||lib_save_pending||edit_return)return 1;
+        if(!sh&&knob==0){lt_coast_cancel();lt_blue(delta);return 1;}
+        lt_encoder(knob,delta,sh);return 1;
+    }
+    if (knob == 3 && te.t!=EDIT_TRACK && !sh && te.mode != TE_M_GAIN && te.mode != TE_M_DUP) { te_scrub_turn(delta); return 1; }   /* scrub: the raw turn */
     if ((acc[knob] > 0 && delta < 0) || (acc[knob] < 0 && delta > 0)) acc[knob] = 0;
     acc[knob] += delta;
     const int st = acc[knob] / 1024;                             /* a step per hardware click */
     acc[knob] -= st * 1024;
     if (!st) return 1;
+
     const int32_t fine = col() / 8 > 0 ? col() / 8 : 1;
     switch (knob) {
     case 0:
@@ -236,18 +240,45 @@ static int input(const op1_input *in)
 {
     const int open = te.t >= 0;
     const int direct = lib_direct && lib.on;
-    if (in->type == OP1_IN_KNOB && (edit_phase==1 || (lib_save_direct && lib.job))) return 1;
+    if (in->type == OP1_IN_KNOB && ((lib_save_direct && lib.job))) return 1;
+    if(in->type==OP1_IN_KNOB&&in->code==0&&opening_list)return lib_knob(0,in->delta);
+    if(in->type==OP1_IN_KNOB&&lib.on&&in->code<4)
+        return lib_knob(in->code,in->delta);
     if (in->type == OP1_IN_KNOB && tape_held) save_hold_armed = 0;
     if (in->type == OP1_IN_KNOB) return (open || direct) && in->code < 4 && !tape_held ? (lib.on ? lib_knob(in->code, in->delta) : knob_open(in->code, in->delta, shift_held || in->shift)) : 0;
     if (in->code >= 0x40) return 0;
     const int code = in->code, sh = in->shift || shift_held;
-    if(edit_phase==1){if(in->pressed&&(code==0x3E||code==KEY_TAPE||code==KEY_SCISSORS))edit_return=1;return 1;}
     if(edit_phase==2){
-        if(code==KEY_TAPE||code==KEY_SCISSORS||code==0x2F){
-            if(in->pressed&&!te_busy()&&!lib.job&&!lib_save_pending)edit_return=1;
+        if(in->pressed&&code!=KEY_SHIFT)lt_coast_cancel();
+        if(code==KEY_TAPE||code==KEY_SCISSORS){
+            if(in->pressed&&!lib.job&&!lib_save_pending)edit_return=1;
             return 1;
         }
-        if(code==0x2D||code==0x2E){if(in->pressed&&code==0x2E&&!te_busy()&&!edit_failed&&!lib.job&&!lib_save_pending)lib_open_req(LC_SAVE);return 1;}
+        if(code==KEY_SHIFT){shift_held=in->pressed;if(!shift_held)lt.focus=0;return 0;}
+        if(code==0x3B){
+            lt.blue=in->pressed;lt.acc=0;
+            if(lt.blue){te.scrub=0;lt.tail=lt.resume=0;}
+            return 1;
+        }
+        if(code==0x24||code==0x25){
+            if(!in->pressed||(!lib.job&&!lib_save_pending&&!te_busy()))lt_arrow(code==0x24?-1:1,in->pressed,sh);
+            return 1;
+        }
+        if(is_ours(code)||(code>=0x2D&&code<=0x2F)||code==0x11){
+            if(!in->pressed||lib.job||lib.cmd||lib_save_pending||edit_return)return 1;
+            switch(code){
+            case 0x22: if(!te_busy()&&!edit_failed)lt_start();break;
+            case 0x23: lt_stop();break;
+            case 0x2F: lt.loop^=1;break;
+            case 0x2D: lt_trim(0,0,1);break;
+            case 0x2E: lt_trim(1,0,1);break;
+            case 0x11: lt.reverse^=1;te.last=lt.reverse?2:0;break;
+            case 0x3E: if(!sh)lt.metro^=1;break;
+            case 0x3D: if(sh)lt_reset();else lt.stretch^=1;break;
+            case 0x3C: if(sh&&!te_busy()&&!edit_failed){lt_release();te_stop_key();lib_open_req(LC_SAVE);}break;
+            }
+            return 1;
+        }
     }
     if(code==0x3E&&!in->pressed&&(lib_red_held||lib_red_completed||lib_red_popup)){lib_red_release();taken[code]=0;return 1;}
     if(code!=0x3E&&in->pressed&&lib_red_held)lib_red_stop();
@@ -257,16 +288,16 @@ static int input(const op1_input *in)
     }
     if (code == KEY_TAPE) {
         if (in->pressed && lib_save_direct && lib.job) { taken[code]=1; return 1; }
-        if (!in->pressed) save_hold_armed = 0;
+        if (!in->pressed) {save_hold_armed = 0;tape_held=0;}
         if (in->pressed) save_hold_armed = !sh && !open && !direct && in->mode == 2 &&
             !lib.job && !lib_save_pending && op1_tape_transport() == OP1_TAPE_STOPPED && !op1_tape_stefan();
         if (in->pressed && in->mode == 2 && (sh || direct)) {
             taken[code] = 1;
             if (lib.job || lib.dropping || pend || te_busy()) { op1_toast("busy"); return 1; }
             if (direct) lib_open_req(LC_CLOSE);
-            else if (open) lib_open_req(LC_LIST);
+            else if (open) {lib_prepare_list();lib_open_req(LC_LIST);}
             else if (op1_tape_transport() != OP1_TAPE_STOPPED || op1_tape_stefan()) op1_toast("stop tape first");
-            else req = 3;
+            else {lib_prepare_list();req = 3;}
             return 1;
         }
         if (!in->pressed && taken[code]) { taken[code] = 0; return 1; }
@@ -282,7 +313,7 @@ static int input(const op1_input *in)
         if (!in->pressed && taken[code]) { taken[code] = 0; return 1; }
         /* Scissors enters the tape editor, without cutting the tape. */
         if(in->pressed && code==KEY_SCISSORS && !lib.job && !lib.dropping && lib.page==LP_LIST){
-            if(!lib_source&&lib.sel<lib.n){lib_pv_stop();edit_request=1;}taken[code]=1;return 1;
+            if(blue_cursor==lib_source&&!lib.cmd&&!navigating&&lib.sel<lib.n&&lib.e[lib.sel].len>0){lib_pv_stop();edit_request=1;}taken[code]=1;return 1;
         }
         const int handled = lib_input(code, in->pressed, sh);
         if (handled && in->pressed) taken[code] = 1;
@@ -329,8 +360,16 @@ static void service(void)
         }
     }
     lib_service();
+    if(opening_list&&!lib.on&&!req)opening_list=0;
     edit_service();
-    if(edit_phase==1)return;
+    
+    if(edit_phase==2){
+        speed_tick();
+        if(!lib.job&&!lib.cmd&&!lib_save_pending&&!edit_return&&!te_busy()&&!edit_failed)lt_coast_tick();
+        else lt_coast_cancel();
+        int bpm=op1_tape_bpm10();
+        if(bpm>=300&&bpm<=3000)lt.beat=(26460000+bpm/2)/bpm;
+    }
     if (req == 1) {
         req = 0;
         if (te.t < 0) {
@@ -362,7 +401,7 @@ static void event(int id, int32_t arg)
     if (id == OP1_EV_TRANSPORT && lib_direct && op1_tape_transport() != OP1_TAPE_STOPPED) { lib_pv_stop(); if (!lib.job) lib_direct_close(); }
     if (id == OP1_EV_TAPE_EDIT) lib_edit(OP1_TAPE_EDIT_OP(arg) == OP1_TAPE_DROP, OP1_TAPE_EDIT_BEFORE(arg));
     if (id == OP1_EV_TAPE_DRAINED) lib_drained();
-    if ((id == OP1_EV_MODE && arg != 2) || id == OP1_EV_TAPE_SWITCH || id == OP1_EV_DISK) { edit_request=0;save_hold_armed = 0; lib_save_abort_direct(); if (req == 3) req = 0; if (lib_direct) lib_direct_close(); }
+    if ((id == OP1_EV_MODE && arg != 2) || id == OP1_EV_TAPE_SWITCH || id == OP1_EV_DISK) { edit_request=0;save_hold_armed = 0; lib_save_abort_direct(); opening_list=0;if (req == 3) req = 0; if (lib_direct) lib_direct_close(); }
     if(edit_phase&&((id==OP1_EV_MODE&&arg!=2)||id==OP1_EV_TAPE_SWITCH||id==OP1_EV_DISK)){
         if(lib.job==LJ_SAVE){if(lib.fd>=0){char p[64];op1_file_close(lib.fd);lib.fd=-1;lib_path(p,lib.idx);op1_file_unlink(p);}lib.job=LJ_NONE;lib_save_reset();}
         if(lib_save_pending){lib_save_reset();op1_text_entry_close(0);}
@@ -370,11 +409,17 @@ static void event(int id, int32_t arg)
     }
     if (id == OP1_EV_MODE && te.t >= 0 && te.t!=EDIT_TRACK) { lib.on = 0; lib.pv = 0; te_close(); }
     if (id == OP1_EV_TAPE_SWITCH || id == OP1_EV_DISK) { if (te.t >= 0) { lib.on = 0; lib.pv = 0; te_close(); } }
+    if(id==OP1_EV_DISK&&!arg){
+        inbox_read(&kn_img_dev);
+        if(refused)op1_toast("library: skipped files");
+        else if(added)op1_toast("library imported");
+        else if(existing)op1_toast("already in library");
+    }
     (void)arg;
 }
 
 /* ---- audio: the clip replaces the output while it plays / scrubs ---- */
-static void out_post(int16_t *l, int16_t *r) { if (lib_hooked()) { lib_block(l, r); return; } if (te.t >= 0 && (te.play == 1 || te.scrub)) te_block(l, r); }
+static void out_post(int16_t *l, int16_t *r) { if (lib_hooked()) { lib_block(l, r); return; } if(te.t==EDIT_TRACK){if(lt.wind||te.scrub)lt_shuttle(l,r);else if(te.play==1)lt_block(l,r);return;} if (te.t >= 0 && (te.play == 1 || te.scrub)) te_block(l, r); }
 
 /* ---- screen (Gfx thread): a black cover over the tape screen, then the clip ---- */
 static const uint8_t c_bg[4] = { 0x01, 0x01, 0x01, 255 }, c_white[4] = { 0xFF, 0xFF, 0xFF, 255 },
@@ -494,7 +539,7 @@ static void lib_draw(void *r)
     /* Draws pixels outside the firmware's SVG tree: feed HK's frame-skip hash.
        Include every visible value, including the inline name and cursor. */
     uint32_t h=0x434c0300u;
-    h=h*33+lib_source;h=h*33+lib.sel;h=h*33+lib.n;h=h*33+lib.page;h=h*33+lib_show_size;
+    h=h*33+blue_cursor;h=h*33+lib_source;h=h*33+lib.sel;h=h*33+lib.n;h=h*33+lib.page;h=h*33+lib_show_size;
     for(int i=0;i<lib.n&&i<LIB_MAX;i++){h=h*33+(uint32_t)lib.e[i].len;for(int k=0;k<LIB_NAME&&lib.e[i].name[k];k++)h=h*33+(uint8_t)lib.e[i].name[k];}
     if(lib.page==LP_RENAME){h=h*33+lib_ren_cursor;for(int k=0;k<LIB_NAME&&lib_edit_name[k];k++)h=h*33+(uint8_t)lib_edit_name[k];}
     op1_screen_hash(0,h);
@@ -505,14 +550,15 @@ static void lib_draw(void *r)
     const int ex=cl_xedge[14],ey=cl_yedge[9];
     for(int yy=0;yy<eh&&ey+yy<cl_cols;yy++)for(int xx=0;xx<ew&&ex+xx<cl_rows;xx++)
         cl_fb[(cl_rows-1-ex-xx)*256+ey+yy]=ear[yy*ew+xx];
-    const char *const names[4]={"clips","sampler","factory","drum"};
-    const int src=lib_source;
+    const char *const names[4]={"clips","library","sampler","drum"};
+    const int src=blue_cursor;
     cl_rect(r,50,8+22*src,126,19,cl_dimblue);
     for(int i=0;i<4;i++)cl_native(r,i,55,12+22*i,13,0,names[i],cl_blue,i==src?cl_dimblue:cl_black,100);
     cl_rect(r,180,9,1,132,cl_blue);
-    if(src){cl_native(r,4,194,12,13,0,"not ready",c_grey,cl_black,110);return;}
+
+    if(src!=lib_source)return;
     int n=lib.n,sel=lib.sel;
-    if(!n){cl_native(r,4,194,12,13,0,"no clips",c_grey,cl_black,110);return;}
+    if(!n){cl_native(r,4,194,12,13,0,src?"empty":"no clips",c_grey,cl_black,110);return;}
     if(sel>=n)sel=n-1;
     int first=sel-2;if(first>n-6)first=n-6;if(first<0)first=0;
     // Adapt the sbrowse.c scroll indicator to six rows.
@@ -533,7 +579,7 @@ static void lib_draw(void *r)
         if(ren){
             int c=lib_ren_cursor-offset;
             cl_rect(r,190+c*7,25+22*k,6,1,c_white);
-        }else if(lib_show_size){
+        }else if(lib_show_size&&lib.e[i].len>0){
             // Composite white at 40% before applying glyph coverage.
             uint8_t info[4]={102,102,102,255};
             for(int channel=0;channel<3;channel++)info[channel]+=(3*bg[channel]+2)/5;
@@ -577,6 +623,7 @@ static void contour_ring(int x,int y,const uint8_t *ink){
         contour_pixel(x+i,y+j,ink,alpha>center?alpha:center);
     }
 }
+#include "head.c"
 static void overlay(void *r, int32_t screen)
 {
     (void)screen;
@@ -588,6 +635,7 @@ static void overlay(void *r, int32_t screen)
     if (lib.on) { lib_draw(r); if(lib_red_popup||lib_red_completed)op1_save_clock_word("DELETING"); return; }
     if(!cl_init(r))return;
     if(te.a1<=te.a0||!te.pk||te.vlen<1)return;
+    if(te.t==EDIT_TRACK){lt_draw(r);return;}
     cl_rect(r,0,0,320,160,cl_black);
     char s[40], *p;
     int32_t a,b;te_sel_range(&a,&b);

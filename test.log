@@ -1,0 +1,27 @@
+PASS: immediate partial blue turn before first service, no push, duration restored on reopen.
+PASS: exact playhead clip, chord cancellation, empty gap, recording guard, cancel, changed tape guard, committed audio and name, no tape writes.
+PASS: 11025-frame Tape Stop and zero tail.
+PASS: scissors edits selected library file on empty tape, reverse export without click, preview, free fades, repeated close/reopen, no tape writes.
+PASS: 90s clip read-only open with disabled writes, scan, cancel, simulated allocation and read failures.
+PASS: arrow coast, natural resume, reversal and Stop cancellation.
+PASS: push-turn zoom bounds, scrub inertia, reversal, stop, both arrows, resume and bar jump.
+PASS: queued blue detents and reversal.
+PASS: all four source highlights, empty folders, split and single-unit events, stale Tape key.
+PASS: clockwise turn then reversal inside consecutive directory reads.
+PASS: 3 external roots, folder navigation, filtering, automatic preview, Lift, edit copy, Shift green, insertion order and protected originals.
+PASS: duration and size respect 40% white ceiling including selected row.
+PASS: scrollbar hidden for six, first/last for 7 through 64.
+PASS: white encoder label retriggers, holds 750 ms, fades over 150 ms across wrap, ignores Shift.
+PASS: feathered clip frame, corner clearance and tape gap.
+PASS: static tape transport with dot and diagonal, no Stop overlay.
+PASS: slide snaps IN and OUT, releases, preserves length and bounds, aligns to beat.
+PASS: continuous rounded steps, isolated impulse and clean strip on 320, 376 and 400 panels.
+PASS: waveform render at nine zoom levels using 44.1 kHz PCM.
+PASS: all seven stepped controls coast on fast turns, reverse, stop at magnets and handle clock wrap.
+PASS: magnets, gain, beat fitting and edit focus.
+PASS: unit pixels in all six rows, Loop Tools and fade overlay.
+PASS: UI drawing, selected slots, host glyph fallback, 320/376/400 panel mapping and canaries.
+PASS: mode gate, stopped-tape gate, empty-head browser, selection, preview, lift, direct drop destination, rename/clear/cancel, duplicate/delete, mode exit.
+PASS: FAT16, nested WAV/AIFF, low space, short writes, hidden and invalid files, repeat import, read-only image.
+PASS: PCM bytes, 24-bit 48 kHz to 44.1 kHz, stereo downmix.
+PASS: outputs/tapeedit.knl 47 exports verified. SDK C and reference loaders match at two addresses.

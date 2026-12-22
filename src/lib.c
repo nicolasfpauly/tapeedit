@@ -12,7 +12,7 @@
 #define LIB_CB_MAX 3969000                   /* the clipboard's 90 s */
 #define LIB_DIR "/yaffs2/user/cliplib"
 #define LIB_FEATURE "tapeedit"
-enum { LC_NONE, LC_LIST, LC_SAVE, LC_LAST, LC_LOAD, LC_DEL, LC_REN, LC_CLOSE, LC_PRESET, LC_LIFT, LC_DROP, LC_DUP, LC_REN_COMMIT };
+enum { LC_NONE, LC_LIST, LC_SAVE, LC_LAST, LC_LOAD, LC_DEL, LC_REN, LC_CLOSE, LC_PRESET, LC_LIFT, LC_DROP, LC_DUP, LC_REN_COMMIT, LC_BROWSE };
 enum { LP_LIST, LP_DELETE, LP_RENAME };
 enum { LJ_NONE, LJ_SAVE, LJ_LOAD, LJ_PRESET, LJ_LIFT, LJ_DUP };
 #define LIB_PRESET_DIR "/yaffs2/user/audio/preset_synth/sampler"   /* the folder the sampler entry lists */
@@ -31,8 +31,14 @@ typedef struct {
 static lib_t lib;
 /* Direct browser: independent of a clip under the head. The fixed buffer is
  * never freed while the audio callback might still be reading it. */
-static volatile uint8_t lib_direct, lib_source;
-static uint8_t lib_show_size;
+static volatile uint8_t lib_direct, lib_source, blue_cursor;
+static int blue_remainder;
+static void reset_source(void){blue_cursor=0;blue_remainder=0;lib_source=0;}
+static volatile uint8_t lib_show_size=1,opening_list;
+static void lib_prepare_list(void){
+    reset_source();lib_show_size=1;opening_list=1;
+    op1_screen_redraw();
+}
 static int lib_dup_fd = -1;
 static int lib_ren_idx, lib_ren_cursor;
 static char lib_edit_name[LIB_NAME + 1];
@@ -40,9 +46,9 @@ static uint8_t lib_save_direct, lib_save_pending;
 static int lib_save_track, lib_save_tape;
 static int32_t lib_save_head;
 static char lib_suggest[LIB_NAME + 1];
-static int16_t lib_direct_rb[2 * TE_STEP];
+
 static int16_t *lib_preview_buffer(void) { return lib_direct ? lib_direct_rb : te.t >= 0 ? te.rb : 0; }
-static void lib_direct_close(void) { lib.pv = 0; lib.on = 0; lib_direct = 0; lib_source = 0; lib.page = LP_LIST; }
+static void lib_direct_close(void) { opening_list=0;lib.pv = 0; lib.on = 0; lib_direct = 0; reset_source(); lib.page = LP_LIST; }
 static char lib_nm[LIB_NAME + 1];            /* the name being typed */
 
 static char *lib_cat(char *p, const char *s) { while (*s) *p++ = *s++; *p = 0; return p; }
@@ -69,9 +75,32 @@ static void lib_refresh(void)
         int c = 0; for (; nm[c] && c < LIB_NAME; c++) lib.e[n].name[c] = nm[c];
         lib.e[n].name[c] = 0; n++;
     }
+    // Descending insertion order, including reuse of free slots.
+    int32_t rank[LIB_MAX];
+    for(int i=0;i<n;i++){
+        char key[16];lib_u(lib_cat(key,"added."),lib.e[i].idx);
+        int32_t a=op1_setting_get(LIB_FEATURE,key,0);
+        int j=i;
+        while(j&&rank[j-1]<a){
+            for(unsigned b=0;b<sizeof lib.e[0];b++){
+                uint8_t*x=(uint8_t*)&lib.e[j],*y=(uint8_t*)&lib.e[j-1];
+                uint8_t v=x[b];x[b]=y[b];y[b]=v;
+            }
+            rank[j]=rank[j-1];j--;
+        }
+        rank[j]=a;
+    }
     lib.n = (uint8_t)n;
     if (lib.sel >= n) lib.sel = (uint8_t)(n ? n - 1 : 0);
 }
+static void mark_added(int id){
+    char key[16];lib_u(lib_cat(key,"added."),id);
+    int32_t seq=op1_setting_get(LIB_FEATURE,"addseq",0);
+    if(seq<0||seq>=2147483646)seq=0;
+    op1_setting_set(LIB_FEATURE,"addseq",seq+1);
+    op1_setting_set(LIB_FEATURE,key,seq+1);
+}
+#include "browse.c"
 static int lib_taken(const char *name, int except)
 {
     for (int i = 0; i < lib.n; i++) {
@@ -134,7 +163,9 @@ static void lib_save_done(const char *text, int ok)
         if (op1_setting_get_str(LIB_FEATURE, key, nm, (int)sizeof nm) <= 0 && lib_size(i) < 0) idx = i;
     }
     if (!idx) { op1_toast("library full"); lib_save_reset(); return; }
-    if (op1_flash_free() < (uint32_t)(lib.sb - lib.sa) * 2 + 0x40000u) { op1_toast("no room"); lib_save_reset(); return; }
+    int frames=lib_save_track==EDIT_TRACK?lt_length():lib.sb-lib.sa;
+    if(frames<2||frames>LIB_CB_MAX){op1_toast("length error");lib_save_reset();return;}
+    if (op1_flash_free() < (uint32_t)frames * 2 + 0x40000u) { op1_toast("no room"); lib_save_reset(); return; }
     /* Commit the clip name only after the complete raw file is closed. */
     {                                                    /* the next suggestion: this name without its trailing number */
         char base[LIB_NAME + 1]; int b = 0; while (lib_nm[b]) b++;
@@ -145,7 +176,7 @@ static void lib_save_done(const char *text, int ok)
         for (int i = 0; i < b; i++) base[i] = lib_nm[i];
         base[b] = 0; op1_setting_set_str(LIB_FEATURE, "cliplib.base", base);
     }
-    lib.idx = idx; lib.pos = 0; lib.len = lib.sb - lib.sa; lib.fd = -1; lib.job = LJ_SAVE;
+    lib.idx = idx; lib.pos = 0; lib.len = frames; lib.fd = -1; lib.job = LJ_SAVE;
 }
 static op1_text_entry_t lib_te;
 static const char lib_chars[] = "abcdefghijklmnopqrstuvwxyz0123456789 -._";
@@ -180,7 +211,7 @@ static void lib_save_prompt_range(int direct)
     lib.sa = a; lib.sb = b; lib_save_track = track; lib_save_tape = op1_tape_current();
     lib_save_direct = (uint8_t)direct; lib_save_pending = 1;
     char base[LIB_NAME + 1]; 
-    if(te.t==EDIT_TRACK&&lib.sel<lib.n)lib_cat(base,lib.e[lib.sel].name);
+    if(te.t==EDIT_TRACK)lib_cat(base,opened_name);
     else if (op1_setting_get_str(LIB_FEATURE, "cliplib.base", base, (int)sizeof base) <= 0) lib_cat(base, "clip");
     for (int i = 1; i < 1000; i++) {
         int c = 0; while (base[c] && c < LIB_NAME - 4) { lib_suggest[c] = base[c]; c++; }
@@ -240,15 +271,16 @@ static void lib_ren_done(const char *text, int ok)
 }
 static int lib_delete(void)
 {
-    if (lib.sel >= lib.n) return 0;
+    if (lib_source || lib.sel >= lib.n || lib.e[lib.sel].idx>64 || !lib.e[lib.sel].idx) return 0;
     char p[64], key[16]; const int idx = lib.e[lib.sel].idx;
     lib_path(p, idx); if (op1_file_unlink(p) < 0) { op1_toast("not deleted"); return 0; }
     lib_key(key, idx); op1_setting_set_str(LIB_FEATURE, key, "");
     lib_refresh(); lib.page = LP_LIST; op1_toast("deleted"); return 1;
 }
+static void lib_pv_service(void);
 static void lib_dup_start(void)
 {
-    if (lib.sel >= lib.n || lib.job) return;
+    if (lib.sel >= lib.n || lib.job || lib.e[lib.sel].len<=0) return;
     lib_pv_stop();
     int i, free_id = 0;
     for (i = 1; i <= LIB_MAX; i++) {
@@ -261,11 +293,20 @@ static void lib_dup_start(void)
     for (i=2;i<1000;i++) {
         int c=0; while(lib.e[lib.sel].name[c] && c<LIB_NAME-4) {lib_nm[c]=lib.e[lib.sel].name[c];c++;}
         lib_nm[c++]=' ';lib_u(lib_nm+c,i);
-        if (!lib_taken(lib_nm,-1)) break;
+        if (!lib_taken(lib_nm,-1)){
+            int used=0;
+            if(lib_source)for(int j=1;j<=64;j++){
+                char key[16],v[16];lib_key(key,j);
+                if(op1_setting_get_str(LIB_FEATURE,key,v,sizeof v)<=0)continue;
+                int k=0;while(v[k]&&v[k]==lib_nm[k])k++;
+                if(!v[k]&&!lib_nm[k]){used=1;break;}
+            }
+            if(!used)break;
+        }
     }
     if (i==1000) return;
-    char path[64]; lib_path(path,lib.e[lib.sel].idx);
-    lib_dup_fd=op1_file_open(path,OP1_FILE_READ);
+    lib_pv_service();
+    lib_dup_fd=read_entry(lib.e[lib.sel].idx);
     if (lib_dup_fd<0) {op1_toast("not duplicated");return;}
     lib.idx=free_id;lib.len=len;lib.pos=0;lib.fd=-1;lib.job=LJ_DUP;
 }
@@ -291,7 +332,7 @@ static void lib_pv_service(void)
         lib.pv_new = 0;
         if (lib.pvfd) { op1_file_close(lib.pvfd - 1); lib.pvfd = 0; }
     }
-    if (!lib.pvfd) { char p[64]; lib_path(p, lib.pv_idx); const int f = op1_file_open(p, OP1_FILE_READ); if (f < 0) { lib.pv = 0; return; } lib.pvfd = f + 1; }
+    if (!lib.pvfd) { const int f = read_entry(lib.pv_idx); if (f < 0) { lib.pv = 0; return; } lib.pvfd = f + 1; }
     const int32_t cur = lib.pv_pos / TE_STEP;
     for (int w = 0; w < 2; w++) {                        /* the current block and the next */
         const int32_t blk = cur + w;
@@ -308,7 +349,7 @@ static void lib_pv_service(void)
 }
 static void lib_pv_start(void)                           /* key thread */
 {
-    if (lib.job || lib.sel >= lib.n) return;
+    if (lib.job || lib.sel >= lib.n || lib.e[lib.sel].len<=0) return;
     lib.pv = 0;
     lib.pv_idx = lib.e[lib.sel].idx; lib.pv_len = lib.e[lib.sel].len; lib.pv_pos = 0;
     lib.pv_blk[0] = lib.pv_blk[1] = -1; lib.pv_new = 1; lib.pv = 1;
@@ -362,7 +403,7 @@ static int lib_input(int code, int pressed, int sh)
 {
     const int ours=(code>=0x06&&code<=0x0C)||(code>=0x21&&code<=0x25)||(code>=0x2D&&code<=0x2F)||(code>=0x3B&&code<=0x3E);
     if (!ours) return 0;
-    if (!pressed || lib.job || lib.cmd || lib.dropping) return 1;
+    if (!pressed || blue_cursor!=lib_source || navigating || edit_request || lib.job || lib.cmd || lib.dropping) return 1;
     if (lib.page==LP_DELETE) {
         if (code==0x3C || code==0x06) lib_open_req(LC_DEL);
         else if(code==0x3E || code==0x09) lib.page=LP_LIST;
@@ -376,11 +417,19 @@ static int lib_input(int code, int pressed, int sh)
     }
     if(code==0x3E&&!sh){lib_red_press();return 1;}
     if (code==0x2F || code==0x09) {lib_pv_stop();lib_open_req(LC_CLOSE);return 1;}
-    if (code==0x3B) {lib_show_size=(lib_show_size+1)%3;return 1;}
-    if (code==0x3D) {lib.sel=0;lib_source=0;lib_pv_stop();return 1;}
+    if (code==0x3B) {lib_show_size=(lib_show_size+1)%3;op1_screen_redraw();return 1;}
+    if (code==0x3D) {request_source(0);return 1;}
     if (code==0x0B) {lib_pv_stop();lib_open_req(LC_DROP);return 1;}
     if (code==0x0C) return 1;
-    if (lib_source || !lib.n) return 1;
+    if (!lib.n || lib.sel>=lib.n) return 1;
+    if(lib_source){
+        if(lib.e[lib.sel].len<=0){
+            if(code==0x3C&&!sh)request_source(4);
+            return 1;
+        }
+        if(code==0x3C&&sh){lib_pv_stop();lib_open_req(LC_DUP);return 1;}
+        if(code!=0x22&&code!=0x23&&code!=0x0A&&code!=0x06)return 1;
+    }
     if (code==0x22) { if(!lib.pv)lib_pv_start();else lib.pv=lib.pv==1?2:1;return 1;}
     if (code==0x23) {lib_pv_stop();return 1;}
     if (code==0x0A || code==0x06) lib_open_req(LC_LOAD);
@@ -393,9 +442,35 @@ static int lib_knob(int knob, int delta)
     static int32_t acc[4];
     if (knob<0 || knob>3) return 0;
     if(lib_red_held)lib_red_stop();
+    // The cursor belongs to the encoder. A slow file scan can only
+    // publish its own list, never overwrite a newer encoder selection.
+    if(knob==0&&(opening_list||lib.page==LP_LIST)&&!edit_request&&!lib.job&&!lib.dropping){
+        if(!delta)return 1;
+        // Respond to the first partial turn. Suppress the remaining
+        // packets of that detent, but never suppress a reversal.
+        static uint32_t lastBlue;
+        uint32_t now=CYCLES();
+        int n=delta/1024;
+        if(n||delta==1||delta==-1){
+            if(!n)n=delta;
+            blue_remainder=0;
+        }else{
+            int dir=delta>0?1:-1;
+            if(now-lastBlue>40000000u||dir*blue_remainder<0)blue_remainder=0;
+            int available=lt_distance(delta)-lt_distance(blue_remainder);
+            if(available>0){n=dir;blue_remainder=dir*(1024-available);}
+            else blue_remainder=-dir*available;
+        }
+        lastBlue=now;
+        if(n){
+            int dest=clampi((int)blue_cursor+n,0,3);
+            if(dest!=blue_cursor){lib.pv=0;blue_cursor=(uint8_t)dest;op1_screen_redraw();}
+        }
+        return 1;
+    }
     if ((acc[knob]>0&&delta<0)||(acc[knob]<0&&delta>0)) acc[knob]=0;
     acc[knob]+=delta;int st=acc[knob]/1024;acc[knob]-=st*1024;
-    if (!st || lib.job || lib.cmd || lib.dropping) return 1;
+    if (!st || blue_cursor!=lib_source || navigating || edit_request || lib.job || lib.cmd || lib.dropping) return 1;
     if (lib.page==LP_RENAME) {
         int n=0;while(lib_edit_name[n])n++;
         int c=lib_ren_cursor;
@@ -409,9 +484,9 @@ static int lib_knob(int knob, int delta)
         return 1;
     }
     if(lib.page!=LP_LIST)return 1;
-    if(knob==0){int src=lib_source+st;lib_source=(uint8_t)(src<0?0:src>3?3:src);lib_pv_stop();return 1;}
-    if(knob!=1||lib_source||!lib.n)return 1;
-    int k=lib.sel+st;lib.sel=(uint8_t)(k<0?0:k>=lib.n?lib.n-1:k);lib_pv_stop();return 1;
+
+    if(knob!=1||!lib.n)return 1;
+    int k=lib.sel+st;lib.sel=(uint8_t)(k<0?0:k>=lib.n?lib.n-1:k);lib_pv_stop();lib_pv_start();return 1;
 }
 static int lib_s_key(int code)                           /* S1 / S2 / S3 with the editor open: 1 */
 {
@@ -459,7 +534,7 @@ static void lib_drop_start(void)
     if ((!lib_direct && te.t < 0) || te_busy() || lib.job || lib.dropping || op1_tape_transport()!=OP1_TAPE_STOPPED || op1_tape_stefan()) { op1_toast("busy"); return; }
     int track=lib_direct?op1_tape_track():te.t; if(track<0||track>3)return;
     if (op1_clipboard_info(&mask, &len) != 1 || len <= 0) { op1_toast("nothing to drop"); return; }
-    if (mask & (mask - 1)) { op1_toast_kind(OP1_TOAST_NO, "all tracks: use the tape"); return; }
+    if (mask & (mask - 1)) { op1_toast("all tracks: use the tape"); return; }
     const int32_t pos = lib_direct ? op1_tape_pos_get() : te.s1 > te.s0 ? te.s0 : te.head;
     if (pos < 0 || pos + len > TE_MAXLEN) { op1_toast("no room"); return; }
     lib.nkeep = 0;
@@ -487,7 +562,7 @@ static void lib_edit(int drop, int before)               /* OP1_EV_TAPE_EDIT, ma
     }
     if (!add) return;
     for (int i = 1; i < n; i++) for (int k = i; k > 0 && stage[k].start < stage[k - 1].start; k--) { op1_tape_clip x = stage[k]; stage[k] = stage[k - 1]; stage[k - 1] = x; }
-    if (op1_tape_clips_set(lib.dtrack, stage, n) < 0) op1_toast_kind(OP1_TOAST_FAULT, "clips not kept");
+    if (op1_tape_clips_set(lib.dtrack, stage, n) < 0) op1_toast("clips not kept");
     else op1_tape_notes_stale(1 << lib.dtrack);
 }
 static void lib_drained(void) { if (lib.dropping == 2) lib_drop_done(); }
@@ -496,7 +571,15 @@ static void lib_drained(void) { if (lib.dropping == 2) lib_drop_done(); }
 static void lib_service(void)
 {
     lib_red_service();
-    const int c = lib.cmd; lib.cmd = 0;
+    navigating=1;
+    const int c=lib.cmd;lib.cmd=0;
+    const int target=blue_cursor;
+    if(lib.on&&lib.page==LP_LIST&&!lib.job&&!lib.dropping&&
+       (c==LC_BROWSE||(!c&&target!=lib_source))){
+        lib_pv_stop();lib_pv_service();
+        browse_scan(target,c==LC_BROWSE&&nav_target==4&&target==lib_source);
+        op1_screen_redraw();
+    }
     if (lib.dropping && CYCLES() - lib.drop_t0 > 3200000000u) { lib.dropping=0;op1_toast("drop unconfirmed"); }   /* (8 s: the queue never answered) */
     if (c == LC_LIFT) lib_lift_start(); else if (c == LC_DROP) lib_drop_start();
     if (c == LC_LIST || c == LC_LAST) {
@@ -504,7 +587,9 @@ static void lib_service(void)
         const int last = (int)op1_setting_get(LIB_FEATURE, "cliplib.last", 0);
         int hit = -1; for (int i = 0; i < lib.n; i++) if (lib.e[i].idx == last) hit = i;
         if (c == LC_LAST && hit >= 0) { lib.sel = (uint8_t)hit; lib_load_start(hit); }
-        else if (te.t >= 0 || lib_direct) { if (hit >= 0) lib.sel = (uint8_t)hit; te_stop_key(); lib.page = LP_LIST; lib.pv = 0; lib_source = 0; lib.on = 1; }
+        else if (te.t >= 0 || lib_direct) { lib.sel=0; te_stop_key(); lib.page = LP_LIST; lib.pv = 0;
+            if(!opening_list)reset_source();
+            lib_show_size=1;lib.on=1;opening_list=0;op1_screen_redraw(); }
     } else if (c == LC_SAVE) lib_save_prompt();
     else if (c == LC_PRESET) lib_preset_prompt();
     else if (c == LC_LOAD) lib_load_start(lib.sel);
@@ -513,21 +598,23 @@ static void lib_service(void)
     else if(c==LC_REN) {
         if(lib.sel<lib.n){lib_pv_stop();lib_ren_idx=lib.e[lib.sel].idx;int k=0;while((lib_edit_name[k]=lib.e[lib.sel].name[k]))k++;lib_ren_cursor=k?k-1:0;lib.page=LP_RENAME;}
     } else if(c==LC_REN_COMMIT){lib.page=LP_LIST;lib_ren_done(lib_edit_name,1);}
-    else if (c == LC_CLOSE) { if (lib_direct) lib_direct_close(); else { lib.on = 0; lib.pv = 0; lib_source = 0; } }
+    else if (c == LC_CLOSE) { if (lib_direct) lib_direct_close(); else { lib.on = 0; lib.pv = 0; reset_source(); } }
+    navigating=0;
     lib_pv_service();
     if (!lib.on && lib.rb_dirty && te.t >= 0 && te.rb) { for (int i = 0; i < TE_RB; i++) te.rb_at[i] = -1; lib.rb_dirty = 0; }
     if (!lib.on && lib.pvfd) { op1_file_close(lib.pvfd - 1); lib.pvfd = 0; }
     if (!lib.job) return;
-    const int32_t n = lib.len - lib.pos < TE_STEP ? lib.len - lib.pos : TE_STEP;
+    int limit=lib.job==LJ_SAVE&&lib_save_track==EDIT_TRACK?2048:TE_STEP;
+    const int32_t n = lib.len - lib.pos < limit ? lib.len - lib.pos : limit;
     char p[64];
     if(lib.job==LJ_DUP){
         int ok=1;lib_path(p,lib.idx);
-        if(lib.fd<0){lib.fd=op1_file_open(p,OP1_FILE_WRITE|OP1_FILE_CREATE|OP1_FILE_TRUNC);if(lib.fd<0)ok=0;}
+        if(lib.fd<0){op1_file_mkdir(LIB_DIR);lib.fd=op1_file_open(p,OP1_FILE_WRITE|OP1_FILE_CREATE|OP1_FILE_TRUNC);if(lib.fd<0)ok=0;}
         if(ok&&n>0){ok=op1_file_read(lib_dup_fd,lib_direct_rb,n*2)==n*2&&op1_file_write(lib.fd,lib_direct_rb,n*2)==n*2;if(ok)lib.pos+=n;}
         if(!ok||lib.pos>=lib.len){
             op1_file_close(lib_dup_fd);lib_dup_fd=-1;
             if(lib.fd>=0){if(op1_file_close(lib.fd)<0)ok=0;lib.fd=-1;}
-            if(ok){char key[16];lib_key(key,lib.idx);op1_setting_set_str(LIB_FEATURE,key,lib_nm);lib_refresh();for(int i=0;i<lib.n;i++)if(lib.e[i].idx==lib.idx)lib.sel=i;}
+            if(ok){char key[16];lib_key(key,lib.idx);op1_setting_set_str(LIB_FEATURE,key,lib_nm);mark_added(lib.idx);reset_source();lib_refresh();for(int i=0;i<lib.n;i++)if(lib.e[i].idx==lib.idx)lib.sel=i;}
             else op1_file_unlink(p);
             lib.job=LJ_NONE;op1_toast(ok?"duplicated":"not duplicated");
         }return;
@@ -541,8 +628,8 @@ static void lib_service(void)
         }
         if (ok && n > 0) {
             int16_t *buf = lib_save_direct ? lib_direct_rb : te.buf;
-            ok = buf && te_io_read(lib_save_track, lib.sa + lib.pos, buf, (int)n);
-            if(ok&&lib_save_track==EDIT_TRACK)for(int i=0;i<n;i++)if(!te_covered(lib.sa+lib.pos+i))buf[i]=0;
+            ok = buf && (lib_save_track==EDIT_TRACK ? lt_render(buf,lib.pos,n)
+                : te_io_read(lib_save_track,lib.sa+lib.pos,buf,n));
             ok=ok&&op1_file_write(lib.fd,buf,(int)n*2)==(int)n*2;
             if (ok) lib.pos += n;
         }
@@ -550,7 +637,7 @@ static void lib_service(void)
             if (lib.fd >= 0) { if (op1_file_close(lib.fd) < 0) ok = 0; lib.fd = -1; }
             if (!ok) { lib_path(p, lib.idx); op1_file_unlink(p); }
             else { char key[16]; lib_key(key, lib.idx); op1_setting_set_str(LIB_FEATURE, key, lib_nm);
-                   op1_setting_set(LIB_FEATURE, "cliplib.last", lib.idx); lib_refresh(); }
+                   op1_setting_set(LIB_FEATURE, "cliplib.last", lib.idx); mark_added(lib.idx);lib_refresh(); }
             lib.job = LJ_NONE; lib_save_reset(); op1_toast(ok ? "clip saved" : "not saved");
         }
         return;
@@ -597,7 +684,7 @@ static void lib_service(void)
     /* load: the file into the clipboard (a one-track lift's content). The content is claimed on the first pass and filled
      * 32 KB a pass; the editor swallows lift / drop meanwhile. */
     if (lib.pos == 0 && lib.fd < 0) {
-        lib_path(p, lib.idx); lib.fd = op1_file_open(p, OP1_FILE_READ);
+        lib.fd = read_entry(lib.idx);
         if (lib.fd < 0) { lib.job = LJ_NONE; op1_toast("not loaded"); return; }
         if (op1_clipboard_write(1 << lib.ch, lib.len) < 0 || !(lib.slot = op1_clipboard_slot(lib.ch))) {
             op1_file_close(lib.fd); lib.fd = -1; lib.job = LJ_NONE; op1_toast("clipboard busy, try again"); return;
@@ -607,7 +694,7 @@ static void lib_service(void)
     if (n > 0) { ok = op1_file_read(lib.fd, lib.slot + lib.pos, (int)n * 2) == (int)n * 2; lib.pos += n; }
     if (!ok || n <= 0) {
         op1_file_close(lib.fd); lib.fd = -1; lib.job = LJ_NONE;
-        if (ok) { op1_setting_set(LIB_FEATURE, "cliplib.last", lib.idx); }
+        if (ok && lib.idx<=64) { op1_setting_set(LIB_FEATURE, "cliplib.last", lib.idx); }
         op1_toast(ok ? "lifted" : "not loaded");
     }
 }

@@ -5,6 +5,6 @@
   "sources": ["tapeedit.c"],
   "loadable": true,
   "author": "pcppcp (op1r), Hundekraft; direct browser prototype by nfpafk",
-  "version": "1.7.0",
+  "version": "1.9.7",
   "claims": ["key:tape:tape+scissors", "key:tape:shift+tape"]
 }

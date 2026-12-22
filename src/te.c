@@ -8,6 +8,7 @@
  * dup mode (red = copies x1..x16 / fill, T1 ok, T4 cancel). */
 #include "te.h"
 
+static int16_t lib_direct_rb[2*TE_STEP];
 te_state te = { .t = -1 };
 static te_span cl[64]; static int ncl;
 static int32_t rd_blk = -2; static const int16_t *rd_p;           /* the buffer last found (one search per 16 k samples) */                           /* the track's clips inside the window */
@@ -44,7 +45,9 @@ int te_open(int t, int32_t head)
     const int32_t npk = (all[k].b - all[k].a + TE_PK - 1) / TE_PK;
     rd_blk = -2; rd_p = 0;
     te.pk = te_alloc((unsigned)npk * 2); te.pk_lo=te_alloc((unsigned)npk*2); te.rb = te_alloc(TE_RB * TE_STEP * 2);
-    te.buf = te_alloc(TE_STEP * 2); te.ubuf = te_alloc(TE_STEP * 2);
+    // Browser preview is closed before Loop Tools opens.
+    te.buf = t==4?lib_direct_rb:te_alloc(TE_STEP*2);
+    te.ubuf = t==4?lib_direct_rb+TE_STEP:te_alloc(TE_STEP*2);
     if (!te.pk || !te.pk_lo || !te.rb || !te.buf || !te.ubuf) { te_close(); return 2; }
     te.t = (int8_t)t; te.a0 = all[k].a; te.a1 = all[k].b;
     te.s0 = te.s1 = 0; te.head = te.play_from = clampi(head, te.a0, te.a1 - 1); te.last = 0;
@@ -65,8 +68,8 @@ void te_close(void)
     if (te.pk) te_free(te.pk);
     if (te.pk_lo)te_free(te.pk_lo);te.pk_lo=0;
     if (te.rb) te_free(te.rb);
-    if (te.buf) te_free(te.buf);
-    if (te.ubuf) te_free(te.ubuf);
+    if (te.buf && te.buf!=lib_direct_rb) te_free(te.buf);
+    if (te.ubuf && te.ubuf!=lib_direct_rb+TE_STEP) te_free(te.ubuf);
     te.pk = te.rb = te.buf = te.ubuf = 0; te.npk = 0;
 }
 
@@ -295,9 +298,11 @@ static void rb_fill(void)
 {
     if (te.t < 0) return;
     const int32_t h = te.head & ~(TE_STEP - 1);
-    const int32_t want[3] = { h, h + TE_STEP, h - TE_STEP };
+    const int32_t edge=te.t==4 && te.last==2?te.s1-1:te.s0;
+    const int32_t want[4] = { h, h + TE_STEP, h - TE_STEP,edge&~(TE_STEP-1) };
+    int count=te.t==4?4:3;
     static uint32_t tick; tick++;
-    for (int w = 0; w < 3; w++) {
+    for (int w = 0; w < count; w++) {
         const int32_t blk = want[w];
         if (blk < (te.a0 & ~(TE_STEP - 1)) || blk >= te.a1) continue;
         int k = -1;
@@ -305,7 +310,7 @@ static void rb_fill(void)
         if (k >= 0) { te.rb_used[k] = tick; continue; }
         uint32_t age = 0; k = 0;                                   /* the least recently wanted buffer */
         for (int i = 0; i < TE_RB; i++) {
-            int keep = 0; for (int x = 0; x < 3; x++) if (te.rb_at[i] == want[x]) keep = 1;
+            int keep = 0; for (int x = 0; x < count; x++) if (te.rb_at[i] == want[x]) keep = 1;
             if (!keep && tick - te.rb_used[i] >= age) { age = tick - te.rb_used[i]; k = i; }
         }
         te.rb_at[k] = -1;
