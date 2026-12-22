@@ -1,0 +1,10 @@
+{
+  "name": "tapeedit",
+  "kind": "feature",
+  "symbol": "FEATURE_tapeedit",
+  "sources": ["tapeedit.c"],
+  "loadable": true,
+  "author": "pcppcp (op1r), Hundekraft; direct browser prototype by nfpafk",
+  "version": "1.7.0",
+  "claims": ["key:tape:tape+scissors", "key:tape:shift+tape"]
+}
